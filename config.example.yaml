@@ -29,6 +29,21 @@
 #   - pattern: "*foo*.domain.tld"
 #     message: "These hosts do not have gorpe configured and can not be queried"
 
+# Seconds to wait for the TCP connection to a gorpe daemon. The command itself
+# may take much longer.
+#connect_timeout: 5
+
+# Calls that can run at the same time: single calls (gorpe_run,
+# gorpe_run_via_proxy) and hosts contacted by gorpe_run_many.
+#worker_threads: 64
+#batch_threads: 32
+
+# Further commands that gorpe_run_many may run with any argument. check_* without
+# an argument and a built-in list of read-only commands are always allowed. Exact names, no patterns. List only commands that change
+# nothing, whatever their argument is. Puppet runs and run_gorpe_proxy are ignored.
+#read_only_commands:
+#  - run_my_inventory
+
 # Command catalog returned by gorpe_list_commands(). Without these keys a
 # built-in catalog of generic gorpe commands is used. Replace it with your
 # own command set, intent → command mapping and proxy routing, either inline

@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import contextvars
+import ctypes
 import fnmatch
 import functools
 import http.client
@@ -12,10 +13,12 @@ import socket
 import ssl
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 import uvicorn
 import yaml
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 logger = logging.getLogger("gorpe-mcp")
 
@@ -126,23 +129,75 @@ def _resolve_paths(config: dict) -> tuple[str, str, str]:
     return cert, key, ca
 
 
-def _gorpe_request(host: str, port: int, command: str, arg: str) -> tuple[int, str, str]:
+GORPE_PORT = 5667
+
+# Seconds to wait for the TCP connection (config: connect_timeout). Firewalls that
+# silently drop packets would otherwise block a call for the kernel's ~2 minutes.
+_connect_timeout: float = 5
+# The TLS handshake gets longer: a badly overloaded host still accepts TCP
+# connections at once, but its gorpe daemon may take a while to answer.
+TLS_TIMEOUT = 20
+# Longest wait for the command itself; puppet runs can take many minutes.
+READ_TIMEOUT = 620
+# Largest answer of a single call. Decoding, filtering and splitting it needs about
+# five times as much memory for a moment.
+MAX_RESPONSE = 64 * 1024 * 1024
+
+
+class _TransportError(Exception):
+    """No usable response from gorpe. `unreachable`: no TCP connection was possible."""
+
+    def __init__(self, message: str, unreachable: bool = False):
+        super().__init__(message)
+        self.unreachable = unreachable
+
+
+def _connect(host: str, port: int) -> http.client.HTTPSConnection:
+    """Open an mTLS connection, with separate time limits for TCP and TLS."""
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        # gorpe daemons may use self-signed certs; match check_gorpe's
+        # InsecureSkipVerify = true behaviour and rely on mTLS for authentication.
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.load_cert_chain(_cert, _key)
+    except OSError as e:
+        raise _TransportError(f"error: cannot load the client certificate: {e}") from e
+
+    try:
+        sock = socket.create_connection((host, port), timeout=_connect_timeout)
+    except socket.gaierror as e:
+        raise _TransportError(f"connection error: cannot resolve {host}: {e}") from e
+    except TimeoutError as e:
+        raise _TransportError(
+            f"connection error: no TCP connection to {host}:{port} within {_connect_timeout:g}s", unreachable=True) from e
+    except OSError as e:
+        raise _TransportError(f"connection error: {host}:{port}: {e}", unreachable=True) from e
+
+    try:
+        sock.settimeout(TLS_TIMEOUT)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn = http.client.HTTPSConnection(host, port, context=ctx)
+        conn.sock = ctx.wrap_socket(sock, server_hostname=host)
+        return conn
+    except (OSError, ValueError) as e:
+        sock.close()
+        raise _TransportError(f"connection error: TLS handshake with {host}:{port} failed: {e}") from e
+
+
+def _gorpe_request(host: str, port: int, command: str, arg: str,
+                   read_timeout: float = READ_TIMEOUT, max_response: int = MAX_RESPONSE) -> tuple[int, str, str]:
     """Make a direct mTLS HTTPS request to a gorpe daemon, requesting JSON output.
 
     Falls back to parsing the legacy text protocol ("Result Code: N") if the
     daemon has not yet been updated to support Accept: application/json.
     Returns (exit_code, output, stderr); stderr is "" unless the daemon sends it
     separately (gorpe JSON mode, newer daemons only).
+    Raises _TransportError when there is no usable response.
     """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    # gorpe daemons may use self-signed certs; match check_gorpe's
-    # InsecureSkipVerify = true behaviour and rely on mTLS for authentication.
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(_cert, _key)
-
+    conn = _connect(host, port)
     try:
-        conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=620)
+        conn.sock.settimeout(read_timeout)
         req_headers = {"Accept": "application/json"}
 
         if arg:
@@ -154,8 +209,10 @@ def _gorpe_request(host: str, port: int, command: str, arg: str) -> tuple[int, s
 
         resp = conn.getresponse()
         content_type = resp.getheader("Content-Type", "")
-        body_bytes = resp.read()
-        conn.close()
+        body_bytes = resp.read(max_response + 1)
+        if len(body_bytes) > max_response:
+            raise _TransportError(f"error: the answer is larger than {max_response / 1024 / 1024:g} MiB; "
+                                  "narrow the command itself, e.g. with -n for log lines")
 
         if "application/json" in content_type:
             data = json.loads(body_bytes.decode())
@@ -172,20 +229,28 @@ def _gorpe_request(host: str, port: int, command: str, arg: str) -> tuple[int, s
             output = text
         return rc, output.strip(), ""
 
+    except _TransportError:
+        raise
+    except TimeoutError as e:
+        raise _TransportError(
+            f"error: no response from {host} within {read_timeout:g}s; the command may still be running there") from e
     except OSError as e:
-        return 3, f"connection error: {e}", ""
+        raise _TransportError(f"connection error: {e}") from e
     except Exception as e:
-        return 3, f"error: {e}", ""
+        raise _TransportError(f"error: {e}") from e
+    finally:
+        conn.close()
 
 
-def _run(host: str, command: str, arg: str | None, proxy: str | None) -> tuple[int, str, str]:
+def _run(host: str, command: str, arg: str | None, proxy: str | None,
+         read_timeout: float = READ_TIMEOUT, max_response: int = MAX_RESPONSE) -> tuple[int, str, str]:
     """Run a gorpe command, optionally via a run_gorpe_proxy hop."""
     if proxy:
         proxy_arg = f"{host} {command}"
         if arg:
             proxy_arg += f" {arg}"
-        return _gorpe_request(proxy, 5667, "run_gorpe_proxy", proxy_arg)
-    return _gorpe_request(host, 5667, command, arg or "")
+        return _gorpe_request(proxy, GORPE_PORT, "run_gorpe_proxy", proxy_arg, read_timeout, max_response)
+    return _gorpe_request(host, GORPE_PORT, command, arg or "", read_timeout, max_response)
 
 
 _PUPPET_EXIT = {
@@ -254,12 +319,217 @@ def _make_result(rc: int, output: str, command: str, grep: str = "", exclude: st
 
 
 
+_HINT_DIRECT = ("The host may be behind a firewall: retry via a monitoring server, "
+                "see the proxy routing in gorpe_list_commands().")
+_HINT_PROXY = "The monitoring server itself is unreachable from here; the target host was not contacted."
+
+
+# --- memory ---------------------------------------------------------------
+# glibc gives every thread a malloc heap of its own and rarely shrinks it. Command
+# output of a few MB in many threads would leave hundreds of MB allocated for good.
+_libc = None
+TRIM_ABOVE = 256 * 1024
+
+
+def _limit_malloc_heaps() -> None:
+    """Let all threads share two malloc heaps and enable _trim_memory (glibc only)."""
+    global _libc
+    try:
+        libc = ctypes.CDLL(None)
+        libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        libc.mallopt(-8, 2)  # M_ARENA_MAX
+        _libc = libc
+    except (OSError, AttributeError, TypeError):
+        logger.info("no glibc: malloc settings unchanged")
+
+
+def _trim_memory(handled: int) -> None:
+    """Return freed memory to the system after an output of `handled` characters."""
+    if _libc is not None and handled > TRIM_ABOVE:
+        _libc.malloc_trim(0)
+
+
 def _run_and_shape(host: str, command: str, arg: str | None, proxy: str | None, cmd_name: str,
                    *shaping) -> dict:
     """Run the gorpe call and shape its output in the worker thread, so a big
     output or slow regex never blocks the event loop for other callers."""
-    rc, output, stderr = _run(host, command, arg, proxy)
-    return _make_result(rc, output, cmd_name, *shaping, stderr=stderr)
+    try:
+        rc, output, stderr = _run(host, command, arg, proxy)
+    except _TransportError as e:
+        # Not shaped: a grep must not hide why there is no output.
+        result = {"exit_code": 3, "output": str(e)}
+        if e.unreachable:
+            result["hint"] = _HINT_PROXY if proxy else _HINT_DIRECT
+        return result
+    result = _make_result(rc, output, cmd_name, *shaping, stderr=stderr)
+    handled = len(output)
+    del output, stderr
+    _trim_memory(handled)
+    return result
+
+
+# The worker threads almost only wait for the network, so their number doesn't
+# depend on the CPU count (asyncio's default pool has just CPUs + 4 threads: a few
+# slow hosts would block every caller). gorpe_run_many has a pool of its own, so a
+# large batch never delays the single calls of other users.
+WORKER_THREADS = 64
+BATCH_THREADS = 32
+_executor = ThreadPoolExecutor(WORKER_THREADS, thread_name_prefix="gorpe")
+_batch_executor = ThreadPoolExecutor(BATCH_THREADS, thread_name_prefix="gorpe-batch")
+
+
+_HOST_RX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
+_COMMAND_RX = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _check_host_syntax(host: str) -> dict | None:
+    """Return a result dict if host isn't a plain hostname or IP, else None.
+
+    The proxy hop sends "<host> <command> <arg>" as one string, so a space in the
+    host would change the command and get past the access policy.
+    """
+    if _HOST_RX.fullmatch(host):
+        return None
+    return {"exit_code": 3, "output": f"invalid host name: {host!r}"}
+
+
+def _check_command(command: str) -> dict | None:
+    """Return a result dict if the command must not be passed on, else None.
+
+    The name becomes the URL path, so only plain names are allowed. run_gorpe_proxy
+    names its real target in the argument, where access_policy and hostname_filters
+    don't look; gorpe_run_via_proxy does the same hop with those checks.
+    """
+    if not _COMMAND_RX.fullmatch(command):
+        return {"exit_code": 3, "output": f"invalid command name: {command!r}"}
+    if command == "run_gorpe_proxy":
+        return {"exit_code": 3, "output": "run_gorpe_proxy can't be called directly, use gorpe_run_via_proxy"}
+    return None
+
+
+# --- gorpe_run_many: read-only commands only -------------------------------
+
+MAX_BATCH_HOSTS = 300
+MAX_BATCH_BYTES = 256 * 1024
+# Largest answer per host. All BATCH_THREADS hosts can answer at the same time, so
+# this bounds the memory of a batch (single calls have no limit).
+MAX_BATCH_RESPONSE = 2 * 1024 * 1024
+DEFAULT_BATCH_TIMEOUT = 60
+
+# Generic commands that only read, whatever their argument is. Besides these, every
+# check_* command is allowed without an argument, the way the monitoring runs it. With
+# one, a check could be told to send data or write a file, so those need to be listed.
+# Sites add their own with `read_only_commands`.
+_READ_ONLY_COMMANDS = frozenset("""
+    run_uptime run_free run_lscpu run_ps run_dmesg run_glances
+    run_df run_df_wild run_lsblk run_iostat_wild run_vmstat_wild
+    run_ip_addr run_ip_route run_iptables_list run_nft_list
+    run_systemctl_list run_journalctl_unit_1h run_journalctl_wild
+    run_ls_wild run_stat_wild run_cat_wild run_tail_wild run_grep_wild
+    run_zgrep_wild run_ztail_wild run_bzgrep_wild run_bztail_wild
+    check_journalctl_unit check_journalctl_instance_unit check_systemctl_status_unit
+    check_systemd_service check_systemd_service_uptime check_service check_fail2ban_jail
+    check_disk check_diskio check_network check_mount check_mount_ro check_linux_bonding
+    check_ps check_procs check_lsof check_lsmod
+""".split())
+_site_read_only_commands: frozenset[str] = frozenset()
+
+# journalctl options that change something (or write a file).
+_JOURNALCTL_CHANGING = (
+    "--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate", "--flush", "--sync", "--relinquish-var",
+    "--smart-relinquish-var", "--cursor-file", "--setup-keys", "--update-catalog",
+)
+
+
+def _never_batch(command: str) -> bool:
+    """Commands that are refused even if the config lists them as read-only:
+    puppet runs, and run_gorpe_proxy because it can start any other command."""
+    return command.startswith("run_puppet_agent") or command == "run_gorpe_proxy"
+
+
+def _parse_read_only_commands(entries) -> frozenset[str]:
+    """Validate the read_only_commands config list (exact command names)."""
+    names = set()
+    for name in entries or []:
+        if not _COMMAND_RX.fullmatch(str(name)) or _never_batch(str(name)):
+            logger.warning("read_only_commands: ignoring %r", name)
+        else:
+            names.add(str(name))
+    return frozenset(names)
+
+
+def _check_read_only(command: str, arg: str) -> str | None:
+    """Return None if gorpe_run_many may run the command, or the reason why not."""
+    # The name becomes the URL path, so "check_w/../run_x" must not get through.
+    if not _COMMAND_RX.fullmatch(command):
+        return f"invalid command name: {command!r}"
+    allowed = (
+        command in _READ_ONLY_COMMANDS
+        or command in _site_read_only_commands
+        or (command.startswith("check_") and not arg.strip())
+    )
+    if not allowed or _never_batch(command):
+        if command.startswith("check_"):
+            return (f"gorpe_run_many accepts '{command}' only without an argument. "
+                    "Use gorpe_run or gorpe_run_via_proxy for one host at a time.")
+        return (f"'{command}' is not on the list of read-only commands for gorpe_run_many. "
+                "Use gorpe_run or gorpe_run_via_proxy for one host at a time.")
+    # Quotes and backslashes don't separate options, so drop them before looking.
+    for token in re.sub(r"[\"'\\]", "", arg).split():
+        option = token.split("=", 1)[0]
+        if "journalctl" in command and option.startswith("--") and option not in ("--", "--cursor"):
+            # getopt accepts abbreviations: --vac is --vacuum-...
+            if any(changing.startswith(option) for changing in _JOURNALCTL_CHANGING):
+                return f"option {option} is not allowed in gorpe_run_many: it can change the journal or write a file"
+        if command.startswith("run_ss") and re.match(r"-[^-]*[KD]|--k|--di", option):
+            return f"option {option} is not allowed in gorpe_run_many: it can close sockets or write a file"
+    return None
+
+
+def _fit_outputs(results: list[dict], max_bytes: int, keep: str) -> None:
+    """Shorten the longest outputs until all of them together fit into max_bytes.
+
+    Short outputs stay complete; only hosts above the common limit are cut.
+    """
+    left, limit = max_bytes, max_bytes
+    sizes = sorted(len(r["output"].encode()) for r in results)
+    for i, size in enumerate(sizes):
+        limit = left // (len(sizes) - i)
+        if size > limit:
+            break
+        left -= size
+    else:
+        return
+    for r in results:
+        raw = r["output"].encode()
+        if len(raw) > limit:
+            raw = raw[:limit] if keep == "start" else raw[len(raw) - limit:]
+            r["output"] = raw.decode(errors="ignore")
+            r["truncated"] = True
+
+
+def _run_batch_host(host: str, command: str, arg: str | None, proxy: str | None, timeout: float,
+                    shaping: tuple) -> tuple[dict, bool]:
+    """Run the command on one host of a batch. Returns (result, unreachable) and
+    never raises, so one bad host can't spoil the results of the others."""
+    try:
+        rc, output, stderr = _run(host, command, arg, proxy, timeout, MAX_BATCH_RESPONSE)
+        shaped = _shape_output(output or "", *shaping)
+    except _TransportError as e:
+        return {"exit_code": 3, "output": str(e)}, e.unreachable
+    except Exception as e:
+        logger.exception("gorpe_run_many host=%s command=%s", host, command)
+        return {"exit_code": 3, "output": f"error: {e}"}, False
+    result = {"exit_code": rc, "output": shaped["output"]}
+    if shaped["truncated"]:
+        result["truncated"] = True
+    if rc != 0 and stderr and not shaped["output"]:
+        # The filters removed everything: still say why the command failed.
+        result["stderr"] = stderr[-500:]
+    handled = len(output)
+    del output, stderr
+    _trim_memory(handled)
+    return result, False
 
 
 mcp = FastMCP("gorpe-mcp")
@@ -272,6 +542,8 @@ _COMMAND_CATALOG = """\
 Call gorpe_list_commands() whenever you are unsure which command to use.
 Use gorpe_run() for direct access; gorpe_run_via_proxy() when the host is
 behind a firewall (try direct first — only fall back to proxy on connection error).
+Same read-only command on several hosts: one gorpe_run_many(hosts=[...]) call, which
+runs them in parallel. Repeat it with monitoring_server=... for the "unreachable" hosts.
 
 ## Proxy routing (use gorpe_run_via_proxy monitoring_server=...)
   Set monitoring_server to the FQDN of any host that has port 5667 access to
@@ -463,11 +735,11 @@ behind a firewall (try direct first — only fall back to proxy on connection er
   check_prometheus_targets — Prometheus scrape target health
   check_icinga          — Icinga2 process health
   check_iptables        — iptables rule validation
-  run_gorpe_proxy       — proxy a gorpe command to another host (used internally by gorpe_run_via_proxy)
+  run_gorpe_proxy       — used internally by gorpe_run_via_proxy, can't be called directly
 """
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def gorpe_list_commands() -> str:
     """Return the full catalog of available gorpe commands with descriptions and usage guidance.
 
@@ -515,9 +787,15 @@ async def gorpe_run(host: str, command: str, arg: str = "", grep: str = "", excl
       2 = changes applied successfully (NOT an error)
       4 = resource failures
       6 = changes applied AND failures
-    exit_code 3 for any command = transport/connection error.
+    exit_code 3 for any command = transport/connection error. If the host can't be reached
+      within a few seconds, "hint" says what to try next.
+    For the same read-only command on several hosts use gorpe_run_many.
     """
     user = _current_user.get()
+    invalid = _check_host_syntax(host) or _check_command(command)
+    if invalid:
+        logger.warning("[%s] gorpe_run REFUSED host=%r command=%r: %s", user, host, command, invalid["output"])
+        return invalid
     filtered = _check_hostname_filter(host)
     if filtered:
         logger.info("[%s] gorpe_run host=%s command=%s matches hostname filter", user, host, command)
@@ -528,7 +806,7 @@ async def gorpe_run(host: str, command: str, arg: str = "", grep: str = "", excl
         return {"exit_code": 3, "output": denied}
     logger.info("[%s] gorpe_run host=%s command=%s arg=%r", user, host, command, arg or "")
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(None, functools.partial(
+    result = await loop.run_in_executor(_executor, functools.partial(
         _run_and_shape, host, command, arg or None, None, command, grep, exclude, head_lines, tail_lines, max_bytes, keep))
     rc = result["exit_code"]
     logger.info("[%s] gorpe_run host=%s command=%s -> exit %d", user, host, command, rc)
@@ -568,6 +846,11 @@ async def gorpe_run_via_proxy(monitoring_server: str, target_host: str, command:
       "stderr" repeats just the stderr part (unaffected by grep/head_lines/tail_lines).
     """
     user = _current_user.get()
+    invalid = _check_host_syntax(target_host) or _check_host_syntax(monitoring_server) or _check_command(command)
+    if invalid:
+        logger.warning("[%s] gorpe_run_via_proxy REFUSED host=%r command=%r: %s",
+                       user, target_host, command, invalid["output"])
+        return invalid
     filtered = _check_hostname_filter(target_host)
     if filtered:
         logger.info("[%s] gorpe_run_via_proxy host=%s command=%s matches hostname filter", user, target_host, command)
@@ -579,12 +862,100 @@ async def gorpe_run_via_proxy(monitoring_server: str, target_host: str, command:
     logger.info("[%s] gorpe_run_via_proxy proxy=%s host=%s command=%s arg=%r",
                 user, monitoring_server, target_host, command, arg or "")
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(None, functools.partial(
+    result = await loop.run_in_executor(_executor, functools.partial(
         _run_and_shape, target_host, command, arg or None, monitoring_server, command, grep, exclude, head_lines, tail_lines, max_bytes, keep))
     rc = result["exit_code"]
     logger.info("[%s] gorpe_run_via_proxy proxy=%s host=%s command=%s -> exit %d",
                 user, monitoring_server, target_host, command, rc)
     return result
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def gorpe_run_many(hosts: list[str], command: str, arg: str = "", monitoring_server: str = "",
+                         grep: str = "", exclude: str = "", head_lines: int = 0, tail_lines: int = 0,
+                         max_bytes: int = DEFAULT_MAX_BYTES, keep: str = "end",
+                         timeout: int = DEFAULT_BATCH_TIMEOUT) -> dict:
+    """Run one read-only gorpe command on many hosts in parallel.
+
+    Use this instead of repeated gorpe_run calls whenever the same check is needed on
+    more than one host. Only commands that don't change anything are accepted: every check_*
+    without arg, the common ones with arg (check_journalctl_unit, check_systemctl_status_unit,
+    check_disk, check_mount, check_ps, ...), the usual run_* readers (run_uptime, run_df, run_ip_addr,
+    run_systemctl_list, run_journalctl_wild, run_cat_wild, run_grep_wild, run_ls_wild, ...)
+    and those the site has added. Puppet runs are refused, noop included.
+
+    hosts: list of FQDNs or IPs, at most 300; duplicates are ignored.
+    command, arg: as for gorpe_run, the same for every host.
+    monitoring_server: if set, reach all hosts through this server (see gorpe_run_via_proxy).
+      Try without it first, then repeat the call with it for the hosts in "unreachable".
+    grep, exclude, head_lines, tail_lines, keep: applied to each host's output, as for gorpe_run.
+      Use them to keep the result small.
+    max_bytes: limit for the output of all hosts together (default 65536). If it is exceeded,
+      the longest outputs are cut and marked "truncated".
+    timeout: seconds to wait for each host's answer (default 60, at most 620).
+
+    Returns {"summary": {"hosts": N, "exit_codes": {"0": N, ...}},
+      "unreachable": [hosts without a TCP connection] and "hint" (only if there are any),
+      "results": {"<host>": {"exit_code": N, "output": "...", "truncated": true (only if cut),
+        "stderr": "..." (only if the command failed and the filters left no output)}}}.
+      An answer of more than 2 MiB from one host is an error; limit log queries with -n.
+    A call that is refused as a whole returns {"exit_code": 3, "output": "<reason>"}.
+    """
+    user = _current_user.get()
+    hosts = list(dict.fromkeys(h.strip() for h in hosts))
+    refused = _check_read_only(command, arg)
+    if not refused and not hosts:
+        refused = "no hosts given"
+    if not refused and len(hosts) > MAX_BATCH_HOSTS:
+        refused = f"too many hosts: {len(hosts)}, at most {MAX_BATCH_HOSTS} per call"
+    if not refused and monitoring_server and _check_host_syntax(monitoring_server):
+        refused = f"invalid host name: {monitoring_server!r}"
+    if not refused:
+        try:
+            re.compile(grep)
+            re.compile(exclude)
+        except re.error as e:
+            refused = f"invalid regex: {e}"
+    if refused:
+        logger.warning("[%s] gorpe_run_many REFUSED command=%s hosts=%d: %s", user, command, len(hosts), refused)
+        return {"exit_code": 3, "output": refused}
+
+    total_bytes = min(max_bytes, MAX_BATCH_BYTES) if max_bytes > 0 else MAX_BATCH_BYTES
+    timeout = max(1, min(timeout, READ_TIMEOUT))
+    shaping = (grep, exclude, head_lines, tail_lines, total_bytes, keep)
+    loop = asyncio.get_running_loop()
+    logger.info("[%s] gorpe_run_many hosts=%d proxy=%s command=%s arg=%r",
+                user, len(hosts), monitoring_server or "-", command, arg)
+
+    async def run_one(host: str) -> tuple[dict, bool]:
+        rejected = _check_host_syntax(host) or _check_hostname_filter(host)
+        denied = None if rejected else _check_access(user, host)
+        if denied:
+            rejected = {"exit_code": 3, "output": denied}
+        if rejected:
+            logger.warning("[%s] gorpe_run_many DENIED host=%r command=%s: %s", user, host, command, rejected["output"])
+            return rejected, False
+        result, unreachable = await loop.run_in_executor(
+            _batch_executor, _run_batch_host, host, command, arg or None, monitoring_server or None, timeout, shaping)
+        logger.info("[%s] gorpe_run_many host=%s command=%s arg=%r -> exit %d",
+                    user, host, command, arg, result["exit_code"])
+        return result, unreachable
+
+    outcomes = await asyncio.gather(*(run_one(h) for h in hosts))
+    results = [result for result, _ in outcomes]
+    _fit_outputs(results, total_bytes, keep)
+
+    exit_codes: dict[str, int] = {}
+    for r in results:
+        code = str(r["exit_code"])
+        exit_codes[code] = exit_codes.get(code, 0) + 1
+    answer: dict = {"summary": {"hosts": len(hosts), "exit_codes": exit_codes}}
+    unreachable = [h for h, (_, u) in zip(hosts, outcomes) if u]
+    if unreachable:
+        answer["unreachable"] = unreachable
+        answer["hint"] = _HINT_PROXY if monitoring_server else _HINT_DIRECT
+    answer["results"] = dict(zip(hosts, results))
+    return answer
 
 
 def _load_catalog(config: dict, default: str) -> str:
@@ -602,6 +973,16 @@ def _load_catalog(config: dict, default: str) -> str:
         except OSError as e:
             logger.warning("catalog_file %s not readable (%s), using built-in catalog", path, e)
     return default
+
+
+def _apply_tuning(config: dict) -> None:
+    """Set the timeout, thread pools and extra read-only commands from the config."""
+    global _connect_timeout, _executor, _batch_executor, _site_read_only_commands
+    _connect_timeout = float(config.get("connect_timeout", _connect_timeout))
+    _executor = ThreadPoolExecutor(int(config.get("worker_threads", WORKER_THREADS)), thread_name_prefix="gorpe")
+    _batch_executor = ThreadPoolExecutor(
+        int(config.get("batch_threads", BATCH_THREADS)), thread_name_prefix="gorpe-batch")
+    _site_read_only_commands = _parse_read_only_commands(config.get("read_only_commands"))
 
 
 def main():
@@ -623,6 +1004,8 @@ def main():
         for user, entry in config.get("access_policy", {}).items()
     }
     _hostname_filters = _parse_hostname_filters(config.get("hostname_filters"))
+    _apply_tuning(config)
+    _limit_malloc_heaps()
     if _access_policy:
         for user, patterns in _access_policy.items():
             logger.info("access policy: %s restricted to %s", user, ", ".join(patterns))

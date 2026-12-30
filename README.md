@@ -69,7 +69,7 @@ The result is a JSON object: `exit_code`, `output`, `exit_meaning` (puppet comma
 | 2 | Changes applied successfully |
 | 4 | Resource failures |
 | 6 | Changes applied AND failures |
-| 3 | Transport error (connection refused, TLS failure) |
+| 3 | Transport error (connection refused, timeout, TLS failure) |
 
 ### `gorpe_run_via_proxy(monitoring_server, target_host, command, arg="", ...)`
 
@@ -85,7 +85,48 @@ gorpe_run_via_proxy(
 )
 ```
 
+`run_gorpe_proxy` can't be called directly with the other tools, because its argument would get past `access_policy` and `hostname_filters`.
+
 The monitoring server must have `run_gorpe_proxy` in its `gorpe.yaml` and must accept connections from this machine's IP in its `allowed_ips`. Always try `gorpe_run` first — only fall back to the proxy if the direct attempt fails.
+
+### `gorpe_run_many(hosts, command, arg="", monitoring_server="", ..., max_bytes=65536, timeout=60)`
+
+Run one read-only command on up to 300 hosts in parallel and get all results in one answer. Use it instead of repeated `gorpe_run` calls.
+
+```python
+gorpe_run_many(["web01.example.com", "web02.example.com", "db01.example.com"], "run_df")
+```
+
+```json
+{
+  "summary": {"hosts": 3, "exit_codes": {"0": 2, "3": 1}},
+  "unreachable": ["db01.example.com"],
+  "hint": "The host may be behind a firewall: ...",
+  "results": {
+    "web01.example.com": {"exit_code": 0, "output": "..."},
+    "web02.example.com": {"exit_code": 0, "output": "..."},
+    "db01.example.com": {"exit_code": 3, "output": "connection error: ..."}
+  }
+}
+```
+
+- **Firewalled hosts:** repeat the call with `monitoring_server` for the hosts listed in `unreachable`. There is no automatic fallback to the proxy.
+- **Read-only commands only:** every `check_*` command without an argument, common ones with an argument (such as `check_systemctl_status_unit` or `check_disk`), and the usual `run_*` readers such as `run_df`, `run_ip_addr`, `run_journalctl_wild` or `run_cat_wild`. Add your own with the config key `read_only_commands`. Puppet runs (also noop) and `run_gorpe_proxy` are always refused, and so are `journalctl` options that change the journal, such as `--vacuum-size`.
+- **Output:** `grep`, `exclude`, `head_lines`, `tail_lines` and `keep` apply to each host. `max_bytes` limits the output of all hosts together; if it is exceeded, the longest outputs are cut and marked `truncated`. An answer of more than 2 MiB from one host is reported as an error, so limit log queries, e.g. with `-n`.
+- **Slow hosts:** `timeout` is the longest wait for each host's answer in seconds.
+- `access_policy` and `hostname_filters` apply to every host, and every host gets its own log line.
+
+The tool is marked as read-only (`readOnlyHint`) for MCP clients. `gorpe_run` and `gorpe_run_via_proxy` are not, because they can also start puppet runs.
+
+### Timeouts and parallel calls
+
+A host has to accept the TCP connection within `connect_timeout` (5 s) and finish the TLS handshake within 20 s. The command itself may take up to 620 s. If there is no TCP connection, the result contains a `hint` to try a monitoring server. With `gorpe_run_via_proxy` these limits apply to the connection to the monitoring server, not to its connection to the target.
+
+Single calls and `gorpe_run_many` use separate thread pools (`worker_threads`, `batch_threads`), so a large batch doesn't delay other users' calls.
+
+### Memory
+
+An answer may be up to 64 MiB, or 2 MiB per host with `gorpe_run_many`; anything larger is reported as an error. On glibc systems all threads share two malloc heaps and freed memory is returned to the system after large outputs, so the process shrinks again.
 
 ## Installation
 
@@ -161,6 +202,10 @@ The built-in command catalog describes generic gorpe commands. If your gorpe dae
 | `port` | `8083` | Listen port (overridden by `--port`) |
 | `access_policy` | — | Per-user host restrictions (fnmatch glob patterns) |
 | `hostname_filters` | — | List of `{pattern, message}` entries (fnmatch globs). Matching hosts return `matches hostname filter` plus `message` as `info` immediately, without a network call |
+| `connect_timeout` | `5` | Seconds to wait for the TCP connection to a gorpe daemon |
+| `worker_threads` | `64` | `gorpe_run` / `gorpe_run_via_proxy` calls that can run at the same time |
+| `batch_threads` | `32` | Hosts that all `gorpe_run_many` calls together contact at the same time |
+| `read_only_commands` | — | Exact names of further commands that `gorpe_run_many` may run. List only commands that change nothing, whatever their argument is |
 | `catalog` | — | Inline command catalog returned by `gorpe_list_commands()`, replacing the built-in one |
 | `catalog_file` | — | Path to a command catalog file (used when `catalog` is not set; falls back to the built-in catalog if unreadable) |
 
